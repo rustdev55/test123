@@ -1,20 +1,25 @@
 $downloads    = Join-Path $env:USERPROFILE "Downloads"
 $zipDir       = "C:\Users\Public\Documents"
+$stagingDir   = Join-Path $zipDir ".staging"
 $watchSeconds = 60   # Set to 0 to run continuously (note: subprocess.run timeout will kill it)
 
 $tempPattern  = '\.(crdownload|part|tmp|partial|download|opdownload|!qb|bc!)$'
-$sourceId     = "DownloadsZipWatcher"
+$createdId    = "DownloadsZipCreated"
+$renamedId    = "DownloadsZipRenamed"
 
 New-Item -ItemType Directory -Path $zipDir -Force | Out-Null
+New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $fsw = New-Object System.IO.FileSystemWatcher $downloads
 $fsw.IncludeSubdirectories = $false
 $fsw.EnableRaisingEvents = $true
 
-Unregister-Event -SourceIdentifier $sourceId -ErrorAction SilentlyContinue
-Register-ObjectEvent -InputObject $fsw -EventName Created -SourceIdentifier $sourceId | Out-Null
-Register-ObjectEvent -InputObject $fsw -EventName Renamed -SourceIdentifier $sourceId | Out-Null
+Unregister-Event -SourceIdentifier $createdId -ErrorAction SilentlyContinue
+Unregister-Event -SourceIdentifier $renamedId -ErrorAction SilentlyContinue
+
+Register-ObjectEvent -InputObject $fsw -EventName Created -SourceIdentifier $createdId | Out-Null
+Register-ObjectEvent -InputObject $fsw -EventName Renamed -SourceIdentifier $renamedId | Out-Null
 
 $zippedSignatures = @{}
 $pending          = @{}
@@ -42,10 +47,9 @@ function Test-ZipValid([string]$ZipPath) {
     }
 }
 
-while ($watchSeconds -eq 0 -or (Get-Date) -lt $deadline) {
-    # Drain all queued watcher events
+function Drain-WatcherEvents([string]$SourceId, [hashtable]$PendingMap) {
     while ($true) {
-        $ev = Wait-Event -SourceIdentifier $sourceId -Timeout 0 -ErrorAction SilentlyContinue
+        $ev = Wait-Event -SourceIdentifier $SourceId -Timeout 0 -ErrorAction SilentlyContinue
         if (-not $ev) { break }
 
         $args = $ev.SourceEventArgs
@@ -53,13 +57,19 @@ while ($watchSeconds -eq 0 -or (Get-Date) -lt $deadline) {
         Remove-Event -EventIdentifier $ev.EventIdentifier
 
         if ($candidatePath -and (Test-Path -LiteralPath $candidatePath -PathType Leaf) -and -not (Test-IsTempPath $candidatePath)) {
-            $pending[$candidatePath] = @{
+            $PendingMap[$candidatePath] = @{
                 LastSize     = -1L
                 StableTicks  = 0
                 LastSeenTick = [Environment]::TickCount64
             }
         }
     }
+}
+
+while ($watchSeconds -eq 0 -or (Get-Date) -lt $deadline) {
+    # Drain both Created and Renamed watcher queues
+    Drain-WatcherEvents -SourceId $createdId -PendingMap $pending
+    Drain-WatcherEvents -SourceId $renamedId -PendingMap $pending
 
     # Evaluate pending files for stability and readiness
     $pathsToRemove = @()
@@ -119,25 +129,25 @@ while ($watchSeconds -eq 0 -or (Get-Date) -lt $deadline) {
             continue
         }
 
-        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($path)
-        $zipName  = "$baseName.zip"
-        $zipPath  = Join-Path $zipDir $zipName
-        $tempZip  = Join-Path $zipDir "$baseName.zip.tmp"
+        $baseName  = [System.IO.Path]::GetFileNameWithoutExtension($path)
+        $zipName   = "$baseName.zip"
+        $zipPath   = Join-Path $zipDir $zipName
+        $stagedZip = Join-Path $stagingDir $zipName
 
         try {
-            if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue }
-            Compress-Archive -LiteralPath $path -DestinationPath $tempZip -Force
+            if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force -ErrorAction SilentlyContinue }
+            Compress-Archive -LiteralPath $path -DestinationPath $stagedZip -Force
 
-            if (-not (Test-ZipValid $tempZip)) {
+            if (-not (Test-ZipValid $stagedZip)) {
                 throw "Generated archive failed integrity check."
             }
 
-            Move-Item -LiteralPath $tempZip -Destination $zipPath -Force
+            Move-Item -LiteralPath $stagedZip -Destination $zipPath -Force
             $zippedSignatures[$path] = $sig
             Write-Output "[ZIPPED] $zipName (size=$($info.Length) bytes, from=$path)"
             $pathsToRemove += $path
         } catch {
-            Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $stagedZip -Force -ErrorAction SilentlyContinue
             Write-Output "[WAIT/RETRY] $zipName : $($_.Exception.Message)"
         }
     }
@@ -149,5 +159,6 @@ while ($watchSeconds -eq 0 -or (Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 1000
 }
 
-Unregister-Event -SourceIdentifier $sourceId -ErrorAction SilentlyContinue
+Unregister-Event -SourceIdentifier $createdId -ErrorAction SilentlyContinue
+Unregister-Event -SourceIdentifier $renamedId -ErrorAction SilentlyContinue
 $fsw.Dispose()
